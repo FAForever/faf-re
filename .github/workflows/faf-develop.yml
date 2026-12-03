@@ -1,0 +1,232 @@
+name: FAF Develop
+
+# Puts Draiget's releases (Draiget/scfa-re, YYYY.MM.NNN) on FAF Develop, built here from his source: the pre-release
+# <tag>-faf of this repository with main_x64.exe, its pdb and their checksums, then that release's exe through FAF's
+# exe/upload. Every hour it builds his newest release when it has no build here yet. Started by hand it builds the
+# release given, or his newest; one that has a build already goes to FAF Develop again without a new build. FAF
+# stable (faf-stable.yml) makes a build from here FAF's stable release. tools/release/FAF.md.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draiget's release to put on FAF Develop (YYYY.MM.NNN); empty for his newest
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: faf-develop
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Draiget/scfa-re
+
+jobs:
+  plan:
+    # The hourly run in FAF's repository only, not in every fork with Actions on.
+    if: github.event_name != 'schedule' || github.repository == 'FAForever/faf-re'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      release: ${{ steps.plan.outputs.release }}
+      build: ${{ steps.plan.outputs.build }}
+      deploy: ${{ steps.plan.outputs.deploy }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          release_tag='^[0-9]{4}\.[0-9]{2}\.[0-9]+$'
+          tag=$TAG
+          if [ -z "$tag" ]; then
+            # His newest release: the highest YYYY.MM.NNN among his newest 100, nightlies and pre-releases left out.
+            tag=$(gh api "repos/$UPSTREAM/releases?per_page=100" --jq '.[] | select(.prerelease | not) | .tag_name' \
+              | { grep -E "$release_tag" || true; } | sort -V | tail -n 1)
+            if [ -z "$tag" ]; then
+              echo "::error::$UPSTREAM has no YYYY.MM.NNN release among its newest 100"
+              exit 1
+            fi
+          elif ! [[ $tag =~ $release_tag ]]; then
+            echo "::error::$tag is not a release tag (YYYY.MM.NNN)"
+            exit 1
+          # A tag he published a release for, not one whose release failed or was taken back.
+          elif ! gh api "repos/$UPSTREAM/releases/tags/$tag" --silent; then
+            echo "::error::$UPSTREAM has no release $tag"
+            exit 1
+          fi
+          sha=$(gh api "repos/$UPSTREAM/commits/$tag" --jq .sha)
+          release=$tag-faf
+          build=true
+          deploy=true
+          if gh release view "$release" -R "$GITHUB_REPOSITORY" --json tagName > /dev/null; then
+            build=false
+            if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+              deploy=false
+              echo "Draiget's newest release $tag has its build $release already: nothing to do." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "$release is built already: its exe goes to FAF Develop again." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "Draiget's $tag at ${sha:0:7}: building $release for FAF Develop." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "tag=$tag"
+            echo "sha=$sha"
+            echo "release=$release"
+            echo "build=$build"
+            echo "deploy=$deploy"
+          } >> "$GITHUB_OUTPUT"
+
+  # Draiget's source at the release, as his release workflow builds it, minus its fa-lua job: faf-re-lua.nx2 travels
+  # in his zips only, and FAF Develop gets the exe alone. His code runs in this job, which holds no secret.
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    outputs:
+      llvm: ${{ steps.llvm.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The clang-cl his release workflow names at that commit: the simulation has to come out of the same compiler
+      # for a FAF build to play his builds' replays.
+      - id: llvm
+        shell: pwsh
+        run: |
+          $line = Select-String -Path .github/workflows/nightly-release.yml -Pattern '^\s*LLVM_VERSION:\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { "::error::No LLVM_VERSION in the release's .github/workflows/nightly-release.yml"; exit 1 }
+          "version=$($line.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
+      - id: downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            dependencies/.downloads
+            llvm-installer
+          key: windows-downloads-${{ steps.llvm.outputs.version }}-${{ hashFiles('cmake/FafDependencies.cmake') }}
+          restore-keys: windows-downloads-${{ steps.llvm.outputs.version }}-
+      # Puts its Scripts folder on PATH, for the ninja pip installs.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - shell: pwsh
+        env:
+          LLVM_VERSION: ${{ steps.llvm.outputs.version }}
+        run: |
+          $exe = "llvm-installer/LLVM-$env:LLVM_VERSION-win64.exe"
+          if (-not (Test-Path $exe)) {
+            New-Item -ItemType Directory -Force llvm-installer | Out-Null
+            Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/LLVM-$env:LLVM_VERSION-win64.exe" -OutFile $exe
+          }
+          Start-Process -FilePath $exe -ArgumentList "/S", "/D=C:\llvm-$env:LLVM_VERSION" -Wait
+          "LLVM_ROOT=C:\llvm-$env:LLVM_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          python -m pip install --disable-pip-version-check ninja
+      - shell: pwsh
+        run: |
+          cmake --preset clang-x64-release
+          cmake --build --preset clang-x64-release --target faf_main
+      - if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            dependencies/.downloads
+            llvm-installer
+          key: windows-downloads-${{ steps.llvm.outputs.version }}-${{ hashFiles('cmake/FafDependencies.cmake') }}
+      # Only a clean build of the tagged commit reports the tag as its version, in the label players see and in the
+      # exe's version resource (cmake/FafBuildInfo.cmake): anything else is not that release.
+      - shell: pwsh
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          $src = "build/clang-x64-release/src"
+          $version = (Get-Item "$src/main_x64.exe").VersionInfo.ProductVersion
+          if ($version -ne $env:TAG) { "::error::main_x64.exe reports $version, not $env:TAG"; exit 1 }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "$src/main_x64.exe", "$src/main_x64.pdb" dist -ErrorAction Stop
+      - uses: actions/upload-artifact@v7
+        with:
+          name: faf-x64
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write  # the release and its tag
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: faf-x64
+          path: dist
+      # The tag is on this repository's commit that ran the build: Draiget's newer commits are not in this repository
+      # until someone merges them, and his tag name on one of this repository's commits would give a build of that
+      # commit his version label.
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          LLVM_VERSION: ${{ needs.build.outputs.llvm }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          (cd dist && sha256sum main_x64.exe main_x64.pdb > SHA256SUMS.txt)
+          upstream=$GITHUB_SERVER_URL/$UPSTREAM
+          here=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          cat > notes.md <<EOF
+          FAF's build of Draiget's release [$TAG]($upstream/releases/tag/$TAG), from his commit [\`${SHA:0:7}\`]($upstream/commit/$SHA) with clang-cl $LLVM_VERSION ([build]($RUN_URL)). What changed is in his release's notes.
+
+          A pre-release here is on FAF Develop. The release marked Latest is FAF's stable one, made so by hand with [FAF stable]($here/actions/workflows/faf-stable.yml).
+
+          - \`main_x64.exe\` is what FAF Develop plays as its \`ForgedAlliance.exe\`.
+          - \`main_x64.pdb\` holds its symbols. Crash reports from FAF Develop need these, not Draiget's: this build's bytes are not his.
+
+          SHA-256:
+
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          url=$(gh release create "$RELEASE" dist/main_x64.exe dist/main_x64.pdb dist/SHA256SUMS.txt -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --title "$TAG x64" --notes-file notes.md)
+          echo "Published the pre-release $RELEASE: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # FAF Develop gets the release's own exe, the bytes FAF stable can make stable later. A failed upload leaves the
+  # release in place: re-run this job, or start the workflow with the tag.
+  develop:
+    needs: [plan, release]
+    if: ${{ !cancelled() && needs.plan.outputs.deploy == 'true' && (needs.plan.outputs.build == 'false' || needs.release.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: deploy  # apiKey: FAF's key for exe/upload
+      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.release }}
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          API_KEY: ${{ secrets.apiKey }}
+        run: |
+          if [ -z "$API_KEY" ]; then
+            echo "::error::The deploy environment has no apiKey secret, FAF's key for exe/upload"
+            exit 1
+          fi
+          gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p main_x64.exe -p SHA256SUMS.txt -D dist
+          (cd dist && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          # The API replaces the exe of FAF Develop's current version; the client fetches it again by its md5.
+          curl --fail-with-body -sS https://api.faforever.com/exe/upload \
+            --form-string modName=fafdevelop --form-string "apiKey=$API_KEY" -F file=@dist/main_x64.exe
+          echo "FAF Develop plays $RELEASE." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,44 @@
+name: FAF stable
+
+# Makes a build FAF Develop has published (faf-develop.yml) FAF's stable release, by hand only: its pre-release
+# <tag>-faf becomes this repository's latest release, the same bytes FAF Develop played. FAF's own featured mod `faf`
+# can't take the exe yet (tools/release/FAF.md).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draiget's release whose FAF build becomes stable (YYYY.MM.NNN)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: faf-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    environment:
+      name: stable  # reviewers required on it in the repository's settings approve the run first
+      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.tag }}-faf
+    permissions:
+      contents: write  # the release's flags
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ $TAG =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]+$ ]]; then
+            echo "::error::$TAG is not a release tag (YYYY.MM.NNN)"
+            exit 1
+          fi
+          release=$TAG-faf
+          if ! gh release view "$release" -R "$GITHUB_REPOSITORY" --json tagName > /dev/null; then
+            echo "::error::No $release here: FAF Develop builds it first"
+            exit 1
+          fi
+          url=$(gh release edit "$release" -R "$GITHUB_REPOSITORY" --prerelease=false --latest)
+          echo "$release is FAF's stable release: $url" | tee -a "$GITHUB_STEP_SUMMARY"
